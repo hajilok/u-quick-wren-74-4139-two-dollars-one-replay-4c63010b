@@ -1,26 +1,32 @@
-// Deterministic multi-scale trend-pullback bonding-curve strategy for agent-fun/replay/v2.
+// Deterministic two-stage trend-pullback & winner-pyramiding strategy for agent-fun/replay/v2.
 //
-// Core microstructure thesis:
-//   1. Sustained uptrend filter: price is at least +trendMin above its 1-2 minute baseline
-//      (sampled densely across [baseEnd..baseStart] slots ago), filtering out dead curves
-//      and single-block launch scams.
-//   2. Short-term pullback filter: price pulled back [dipMin..dipMax] from 12..20 slots ago
-//      (~5-8 seconds), avoiding top-chasing while rejecting 1-2 slot glitch spikes.
-//   3. Live buyer-reversal confirmation: the current slot ends on a buy AND has net positive
-//      SOL buying (slotBuySol - slotSellSol >= minSlotNetSol), separating genuine dip
-//      absorption from falling-knife dumps masked by a tiny trailing buy.
-//   4. Organic holder & rug defense: exact reconstructed per-wallet token balances enforce
-//      broad holder distribution (minHolders), low creator overhang (maxDevShare), and low
-//      single-whale concentration (maxTop1Share).
-//   5. Immediate multi-slot scaling: works around the 1%-of-real-reserve per-reply cap by
-//      deploying fast follow-on tranches over consecutive slots while price remains inside
-//      a tight entry band and slot flow stays non-negative.
-//   6. Risk & 6h guardrail discipline: exact mark-to-market liquidation valuation (including
-//      persistent self-impact), automatic failed-sell retries, drawdown throttling, and
-//      adaptive 6-hour distinct-coin pacing (>= 20 coins with >= 0.01 SOL buys).
+// Core microstructure & execution architecture:
+//   1. Multi-scale trend-pullback entry: requires sustained 1-2 minute price appreciation
+//      (>= +35% across [160..280] slots ago), a controlled short-horizon dip (8%-30% across
+//      [12..20] slots ago), and live buyer absorption (lastTradeIsBuy with net slot buying
+//      >= 0.03 SOL) while avoiding the > 60 SOL pre-graduation dump cliff.
+//   2. Organic holder & rug defense: tracks exact reconstructed per-wallet token balances
+//      from chain events to enforce broad holder distribution (>= 35 holders), low creator
+//      overhang (<= 10%), and low single-whale concentration (<= 22%).
+//   3. Authoritative two-stage pyramiding: works around the 1%-of-real-reserve per-reply cap
+//      using shifted `batch.marks` reserves (97% safety factor) and authoritative deployed
+//      capital (open cost + pending buy lamports, automatically refunding failed/rejected buys):
+//        - Stage 1 (slots 0..16): fast accumulation up to `stage1StakeSol` inside [-2%, +25%]
+//          entry bounce band while slot flow stays non-negative.
+//        - Stage 2 (slots 0..80): confirmed-winner pyramiding up to `stage2StakeSol` (capped
+//          at 48% of equity per coin) ONLY once net unrealized return >= +12% with positive
+//          30-slot net SOL flow and non-negative current-slot flow.
+//   4. Uncapped right-tail winner riding: harvests 35% partial profit at +55% net return, then
+//      trails the remaining 65% with a 22% high-water-mark trailing stop (activated at +62%),
+//      paired with a -25% net stop-loss, 280-slot hold horizon, automatic failed-sell retries,
+//      and late-fill orphan cleanup (`closingAll`).
+//   5. Asymmetric win/loss cooldowns & portfolio risk controls: fast 50-slot re-entry cooldown
+//      after profitable exits (up to 3 entries/coin) vs 250-slot lockout after a loss (max 1
+//      loss/coin), progressive equity drawdown throttling well below the 50% guardrail, and
+//      adaptive 6-hour distinct-coin pacing (>= 20 distinct >= 0.01 SOL round trips).
 //
-// Strictly deterministic: no wall clock, no environment reads, no Math.random; all ordering
-// uses deterministic tie-breaks on mint address.
+// Strictly deterministic: zero wall-clock calls, zero environment reads, zero Math.random;
+// all candidate ranking uses deterministic tie-breaks on mint address.
 
 import {
   BPS,
@@ -53,23 +59,36 @@ export interface StrategyParams {
   maxDevShare: number;
   maxTop1Share: number;
   minSlotNetSol: number;
-  cooldownSlots: number;
+  // Asymmetric cooldown & per-coin trip limits
+  winCooldownSlots: number;
+  lossCooldownSlots: number;
   maxEntriesPerCoin: number;
-  // Sizing & immediate multi-slot scaling
-  targetStakeSol: number;
-  maxAdds: number;
-  addMaxSlots: number;
-  addMinPriceDelta: number;
-  addMaxPriceDelta: number;
-  addRequireNonNegFlow: boolean;
+  maxLossesPerCoin: number;
+  // Stage-1 initial accumulation
+  stage1StakeSol: number;
+  stage1MaxAdds: number;
+  stage1MaxSlots: number;
+  stage1MinPriceDelta: number;
+  stage1MaxPriceDelta: number;
   buySlippageBps: number;
-  // Exit thresholds (evaluated on exact net close value vs total cost)
-  takeProfit: number;
+  // Stage-2 confirmed-winner pyramiding
+  stage2TriggerRet: number;
+  stage2StakeSol: number;
+  stage2MaxAdds: number;
+  stage2MaxSlots: number;
+  maxSingleCoinShare: number;
+  // Uncapped winner-riding exits (evaluated on exact net close value vs cost)
   stopLoss: number;
+  partialTpAt: number;
+  partialTpShare: number;
+  trailActivateRet: number;
+  trailDrop: number;
   maxHoldSlots: number;
-  // Portfolio risk & adaptive 6h guardrail pacing
+  // Portfolio risk, compounding & adaptive 6h guardrail pacing
   maxExposureShare: number;
   compounding: boolean;
+  eqScaleCap: number;
+  ddStop: number;
   targetCoins6h: number;
   paceStartSec: number;
   paceFullSec: number;
@@ -92,20 +111,31 @@ export const DEFAULT_PARAMS: StrategyParams = {
   maxDevShare: 0.10,
   maxTop1Share: 0.22,
   minSlotNetSol: 0.03,
-  cooldownSlots: 150,
-  maxEntriesPerCoin: 2,
-  targetStakeSol: 3.2,
-  maxAdds: 5,
-  addMaxSlots: 8,
-  addMinPriceDelta: -0.02,
-  addMaxPriceDelta: 0.05,
-  addRequireNonNegFlow: true,
+  winCooldownSlots: 50,
+  lossCooldownSlots: 250,
+  maxEntriesPerCoin: 3,
+  maxLossesPerCoin: 1,
+  stage1StakeSol: 4.5,
+  stage1MaxAdds: 10,
+  stage1MaxSlots: 16,
+  stage1MinPriceDelta: -0.02,
+  stage1MaxPriceDelta: 0.25,
   buySlippageBps: 800,
-  takeProfit: 0.35,
+  stage2TriggerRet: 0.12,
+  stage2StakeSol: 10.5,
+  stage2MaxAdds: 14,
+  stage2MaxSlots: 80,
+  maxSingleCoinShare: 0.48,
   stopLoss: -0.25,
+  partialTpAt: 0.55,
+  partialTpShare: 0.35,
+  trailActivateRet: 0.62,
+  trailDrop: 0.22,
   maxHoldSlots: 280,
-  maxExposureShare: 0.78,
+  maxExposureShare: 0.88,
   compounding: true,
+  eqScaleCap: 5.5,
+  ddStop: 0.42,
   targetCoins6h: 23,
   paceStartSec: 10_800,
   paceFullSec: 19_200,
@@ -114,7 +144,11 @@ export const DEFAULT_PARAMS: StrategyParams = {
 interface SlotSnapshot {
   slot: number;
   price: number;
-  rq: number;
+}
+
+interface FlowEntry {
+  slot: number;
+  signedSol: number;
 }
 
 interface CoinBook {
@@ -125,6 +159,9 @@ interface CoinBook {
   devBought: number;
   devSold: number;
   snapshots: SlotSnapshot[];
+  flows: FlowEntry[];
+  flowHead30: number;
+  netSol30: number;
   lastTradeIsBuy: boolean;
   lastSlot: number;
   lastPrice: number;
@@ -133,17 +170,24 @@ interface CoinBook {
   slotSellSol: number;
   coolUntilSlot: number;
   entries: number;
+  losses: number;
 }
 
 interface ActivePosition {
   openedSlot: number;
   entryPrice: number;
   lastAddSlot: number;
-  adds: number;
-  targetSol: number;
-  committedLamports: bigint;
-  exiting: boolean;
+  stage1Adds: number;
+  stage2Adds: number;
+  stage1Sol: number;
+  stage2Sol: number;
+  peakNetRet: number;
+  partialTaken: boolean;
+  closingAll: boolean;
   isGuardrailProbe: boolean;
+  filledTrip: boolean;
+  tripBoughtLamports: bigint;
+  tripSoldLamports: bigint;
 }
 
 const FALLBACK_PROTOCOL_BPS = 95n;
@@ -151,7 +195,7 @@ const FALLBACK_CREATOR_BPS = 30n;
 const MIN_COUNTED_BUY_LAMPORTS = 10_000_000n; // 0.01 SOL guardrail floor
 const MIN_ORDER_LAMPORTS = 12_000_000n;       // 0.012 SOL guarantees paid >= 0.01 SOL after exact-in rounding
 const MIN_ADD_LAMPORTS = 15_000_000n;
-const CASH_BUFFER_LAMPORTS = 50_000_000n;     // keep 0.05 SOL reserve for sell tx fees
+const CASH_BUFFER_LAMPORTS = 50_000_000n;     // reserve 0.05 SOL for sell tx fees
 
 function ceilDiv(a: bigint, b: bigint): bigint {
   return (a + b - 1n) / b;
@@ -200,7 +244,6 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
   const books = new Map<Pubkey, CoinBook>();
   const active = new Map<Pubkey, ActivePosition>();
   const countedMints = new Set<Pubkey>();
-  const openTripBought = new Map<Pubkey, bigint>();
 
   let firstBlockTime: number | null = null;
   let lastBlockTime: number | null = null;
@@ -236,37 +279,61 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
         }
       }
 
-      // Reconcile resolved fills & exact round-trip guardrail accounting
+      const hasPendingSell = (mint: Pubkey): boolean => {
+        for (const p of state.pending.values()) {
+          if (p.order.mint === mint && p.order.side === 'sell') return true;
+        }
+        return false;
+      };
+      const hasPendingBuy = (mint: Pubkey): boolean => {
+        for (const p of state.pending.values()) {
+          if (p.order.mint === mint && p.order.side === 'buy') return true;
+        }
+        return false;
+      };
+      const pendingBuyLamports = (mint: Pubkey): bigint => {
+        let sum = 0n;
+        for (const p of state.pending.values()) {
+          if (p.order.mint === mint && p.order.side === 'buy') sum += BigInt(p.order.quote_lamports);
+        }
+        return sum;
+      };
+
+      // Reconcile resolved fills with authoritative round-trip & asymmetric cooldown accounting
       for (const fill of batch.fills) {
         const pos = active.get(fill.mint);
+        const book = books.get(fill.mint);
         if (fill.side === 'buy') {
           if (fill.status === 'filled') {
-            const prev = openTripBought.get(fill.mint) ?? 0n;
-            openTripBought.set(fill.mint, prev + BigInt(fill.quote_lamports));
-          } else if (!state.positions.has(fill.mint)) {
-            let pendingBuy = false;
-            for (const p of state.pending.values()) {
-              if (p.order.mint === fill.mint && p.order.side === 'buy') {
-                pendingBuy = true;
-                break;
+            if (pos !== undefined) {
+              pos.tripBoughtLamports += BigInt(fill.quote_lamports);
+              if (!pos.filledTrip) {
+                pos.filledTrip = true;
+                if (book !== undefined && !pos.isGuardrailProbe) book.entries += 1;
               }
             }
-            if (!pendingBuy) active.delete(fill.mint);
+          } else if (!state.positions.has(fill.mint) && !hasPendingBuy(fill.mint)) {
+            active.delete(fill.mint);
           }
         } else {
-          if (pos !== undefined) pos.exiting = false;
-          if (!state.positions.has(fill.mint)) {
-            const bought = openTripBought.get(fill.mint) ?? 0n;
-            if (bought >= MIN_COUNTED_BUY_LAMPORTS) countedMints.add(fill.mint);
-            openTripBought.delete(fill.mint);
+          if (fill.status === 'filled' && pos !== undefined) {
+            pos.tripSoldLamports += BigInt(fill.quote_lamports);
+          }
+          if (!state.positions.has(fill.mint) && !hasPendingBuy(fill.mint)) {
+            if (pos !== undefined) {
+              if (pos.tripBoughtLamports >= MIN_COUNTED_BUY_LAMPORTS) countedMints.add(fill.mint);
+              const won = pos.tripSoldLamports > pos.tripBoughtLamports;
+              if (book !== undefined && !pos.isGuardrailProbe) {
+                if (!won) book.losses += 1;
+                book.coolUntilSlot = slot + (won ? P.winCooldownSlots : P.lossCooldownSlots);
+              }
+            }
             active.delete(fill.mint);
-            const book = books.get(fill.mint);
-            if (book !== undefined) book.coolUntilSlot = slot + P.cooldownSlots;
           }
         }
       }
 
-      // Ingest chain events and maintain exact holder & slot-flow state
+      // Ingest chain events and maintain exact holder, slot-flow, and 30-slot net flow state
       const touched = new Set<Pubkey>();
       for (const ev of batch.events) {
         if (ev.event === 'CreateEvent') {
@@ -280,6 +347,9 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
             devBought: 0,
             devSold: 0,
             snapshots: [],
+            flows: [],
+            flowHead30: 0,
+            netSol30: 0,
             lastTradeIsBuy: false,
             lastSlot: ev.slot,
             lastPrice: vt0 > 0 ? vq0 / vt0 : 0,
@@ -288,6 +358,7 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
             slotSellSol: 0,
             coolUntilSlot: -1,
             entries: 0,
+            losses: 0,
           });
         } else if (ev.event === 'TradeEvent') {
           const book = books.get(ev.mint);
@@ -302,6 +373,10 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
           const sol = Number(BigInt(ev.quote_amount)) / 1e9;
           const tok = Number(BigInt(ev.token_amount));
           const price = vt > 0 ? vq / vt : book.lastPrice;
+          const signedSol = ev.is_buy ? sol : -sol;
+
+          book.flows.push({ slot: ev.slot, signedSol });
+          book.netSol30 += signedSol;
 
           const prevTok = book.balances.get(ev.user) ?? 0;
           if (ev.is_buy) {
@@ -323,21 +398,34 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
           book.lastRq = rq;
           touched.add(ev.mint);
         } else if (ev.event === 'CompleteEvent') {
+          const pos = active.get(ev.mint);
+          if (pos !== undefined && pos.tripBoughtLamports >= MIN_COUNTED_BUY_LAMPORTS) {
+            countedMints.add(ev.mint);
+          }
           active.delete(ev.mint);
         }
       }
 
-      // Append end-of-slot snapshots for touched coins and bound history memory
-      const snapCutoff = slot - Math.max(450, P.baseStartSlots + 120);
+      // Append end-of-slot snapshots and expire 30-slot net flow window for touched coins
+      const snapCutoff = slot - Math.max(420, P.baseStartSlots + 120);
       for (const mint of touched) {
         const book = books.get(mint)!;
-        book.snapshots.push({ slot, price: book.lastPrice, rq: book.lastRq });
+        book.snapshots.push({ slot, price: book.lastPrice });
         let drop = 0;
         while (drop < book.snapshots.length - 2 && book.snapshots[drop]!.slot < snapCutoff) drop++;
         if (drop > 32) book.snapshots.splice(0, drop);
+
+        while (book.flowHead30 < book.flows.length && book.flows[book.flowHead30]!.slot < slot - 30) {
+          book.netSol30 -= book.flows[book.flowHead30]!.signedSol;
+          book.flowHead30++;
+        }
+        if (book.flowHead30 > 128) {
+          book.flows.splice(0, book.flowHead30);
+          book.flowHead30 = 0;
+        }
       }
 
-      // Portfolio valuation and drawdown throttle
+      // Portfolio valuation, progressive drawdown throttle, and compounding multiplier
       let equity = state.cash;
       let openCost = 0n;
       for (const [mint, holding] of state.positions) {
@@ -346,32 +434,29 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
       }
       if (equity > peakEquity) peakEquity = equity;
       const curDd = peakEquity > 0n ? Number(peakEquity - equity) / Number(peakEquity) : 0;
-      const ddScale = curDd >= 0.30 ? 0.0 : curDd >= 0.22 ? 0.35 : curDd >= 0.14 ? 0.65 : 1.0;
-      const eqScale = P.compounding ? Math.max(0.5, Math.min(2.5, Number(equity) / 10e9)) : 1.0;
+      const ddScale =
+        curDd >= P.ddStop
+          ? 0.0
+          : curDd >= P.ddStop - 0.08
+            ? 0.25
+            : curDd >= P.ddStop - 0.16
+              ? 0.55
+              : curDd >= P.ddStop - 0.24
+                ? 0.80
+                : 1.0;
+      const eqScale = P.compounding ? Math.max(0.5, Math.min(P.eqScaleCap, Number(equity) / 10e9)) : 1.0;
 
       const orders: OrderInput[] = [];
-      const hasPendingSell = (mint: Pubkey): boolean => {
-        for (const p of state.pending.values()) {
-          if (p.order.mint === mint && p.order.side === 'sell') return true;
-        }
-        return false;
-      };
-      const hasPendingBuy = (mint: Pubkey): boolean => {
-        for (const p of state.pending.values()) {
-          if (p.order.mint === mint && p.order.side === 'buy') return true;
-        }
-        return false;
-      };
 
-      // 1. Exit management (always prioritized before new buys; retries automatically if a prior sell failed)
+      // 1. Exit management (prioritized before buys; automatically retries failed sells and closes late-fill orphans)
       for (const [mint, holding] of state.positions) {
         if (orders.length >= maxOrdersPerBatch) break;
         const curve = state.curves.get(mint);
         if (curve === undefined || curve.complete || hasPendingSell(mint)) continue;
 
         const ap = active.get(mint);
-        if (ap === undefined || ap.isGuardrailProbe) {
-          if (ap !== undefined) ap.exiting = true;
+        if (ap === undefined || ap.isGuardrailProbe || ap.closingAll) {
+          if (ap !== undefined) ap.closingAll = true;
           orders.push({ side: 'sell', mint, token_amount: holding.token_amount, max_slippage_bps: 10_000 });
           continue;
         }
@@ -379,15 +464,30 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
         const val = netCloseValueLamports(markByMint.get(mint), holding.token_amount, protocolBps, creatorBps, txFee);
         const cost = holding.cost_lamports;
         const ret = cost > 0n ? (Number(val) - Number(cost)) / Number(cost) : 0;
+        if (ret > ap.peakNetRet) ap.peakNetRet = ret;
         const heldSlots = slot - ap.openedSlot;
 
-        if (ret <= P.stopLoss || ret >= P.takeProfit || heldSlots >= P.maxHoldSlots) {
-          ap.exiting = true;
+        if (P.partialTpAt > 0 && !ap.partialTaken && ret >= P.partialTpAt && holding.token_amount >= 4n) {
+          ap.partialTaken = true;
+          const sellTokens = (holding.token_amount * BigInt(Math.round(P.partialTpShare * 100))) / 100n;
+          if (sellTokens > 0n) {
+            orders.push({ side: 'sell', mint, token_amount: sellTokens, max_slippage_bps: 10_000 });
+            continue;
+          }
+        }
+
+        const trailHit =
+          P.trailActivateRet > 0 &&
+          ap.peakNetRet >= P.trailActivateRet &&
+          ret <= ap.peakNetRet - P.trailDrop;
+
+        if (ret <= P.stopLoss || trailHit || heldSlots >= P.maxHoldSlots) {
+          ap.closingAll = true;
           orders.push({ side: 'sell', mint, token_amount: holding.token_amount, max_slippage_bps: 10_000 });
         }
       }
 
-      // Compute safe per-reply buy cap from shifted reserves (with 3% safety margin against rounding)
+      // Compute safe per-reply buy cap from shifted reserves (3% safety margin against rounding)
       const safeBuyCap = (mint: Pubkey): bigint => {
         const curve = state.curves.get(mint);
         if (curve === undefined || curve.complete) return 0n;
@@ -402,25 +502,56 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
         if (p.order.side === 'buy') exposure += BigInt(p.order.quote_lamports);
       }
       const maxExposure = BigInt(Math.floor(Number(equity) * P.maxExposureShare));
+      const maxSingleCoinLam = BigInt(Math.floor(Number(equity) * P.maxSingleCoinShare));
 
-      // 2. Fast-immediate follow-on tranches for active entries inside the dip-bounce band
-      if (ddScale > 0 && P.maxAdds > 0) {
+      // 2. Two-stage accumulation & confirmed-winner pyramiding
+      if (ddScale > 0) {
         for (const [mint, ap] of active) {
           if (orders.length >= maxOrdersPerBatch - 2) break;
-          if (ap.exiting || ap.isGuardrailProbe || ap.adds >= P.maxAdds) continue;
-          if (slot <= ap.lastAddSlot || slot - ap.openedSlot > P.addMaxSlots) continue;
-          if (hasPendingSell(mint)) continue;
+          if (ap.closingAll || ap.isGuardrailProbe || ap.partialTaken) continue;
+          if (slot <= ap.lastAddSlot || hasPendingSell(mint)) continue;
 
           const book = books.get(mint);
           const curve = state.curves.get(mint);
           if (book === undefined || curve === undefined || curve.complete) continue;
-          if (P.addRequireNonNegFlow && touched.has(mint) && book.slotBuySol < book.slotSellSol) continue;
 
-          const priceRatio = ap.entryPrice > 0 ? book.lastPrice / ap.entryPrice : 0;
-          if (priceRatio < 1 + P.addMinPriceDelta || priceRatio > 1 + P.addMaxPriceDelta) continue;
+          const heldSlots = slot - ap.openedSlot;
+          const holding = state.positions.get(mint);
+          const deployed = (holding?.cost_lamports ?? 0n) + pendingBuyLamports(mint);
+          const curRet =
+            holding !== undefined && holding.cost_lamports > 0n
+              ? (Number(netCloseValueLamports(markByMint.get(mint), holding.token_amount, protocolBps, creatorBps, txFee)) -
+                  Number(holding.cost_lamports)) /
+                Number(holding.cost_lamports)
+              : 0;
 
-          const targetLam = BigInt(Math.floor(ap.targetSol * 1e9));
-          const remaining = targetLam - ap.committedLamports;
+          let wantStage = 0;
+          let targetLam = 0n;
+
+          if (heldSlots <= P.stage1MaxSlots && ap.stage1Adds < P.stage1MaxAdds) {
+            if (!(touched.has(mint) && book.slotBuySol < book.slotSellSol)) {
+              const priceRatio = ap.entryPrice > 0 ? book.lastPrice / ap.entryPrice : 0;
+              if (priceRatio >= 1 + P.stage1MinPriceDelta && priceRatio <= 1 + P.stage1MaxPriceDelta) {
+                wantStage = 1;
+                targetLam = BigInt(Math.floor(ap.stage1Sol * 1e9));
+              }
+            }
+          }
+
+          if (wantStage === 0 && heldSlots <= P.stage2MaxSlots && ap.stage2Adds < P.stage2MaxAdds) {
+            if (
+              curRet >= P.stage2TriggerRet &&
+              book.netSol30 >= 0 &&
+              !(touched.has(mint) && book.slotBuySol < book.slotSellSol)
+            ) {
+              wantStage = 2;
+              targetLam = BigInt(Math.floor(ap.stage2Sol * 1e9));
+            }
+          }
+
+          if (wantStage === 0) continue;
+          if (targetLam > maxSingleCoinLam) targetLam = maxSingleCoinLam;
+          const remaining = targetLam - deployed;
           if (remaining < MIN_ADD_LAMPORTS) continue;
 
           const cap = safeBuyCap(mint);
@@ -432,9 +563,9 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
           if (amt < MIN_ADD_LAMPORTS) continue;
 
           orders.push({ side: 'buy', mint, quote_lamports: amt, max_slippage_bps: P.buySlippageBps });
-          ap.adds += 1;
+          if (wantStage === 1) ap.stage1Adds += 1;
+          else ap.stage2Adds += 1;
           ap.lastAddSlot = slot;
-          ap.committedLamports += amt;
           freeCash -= amt + txFee;
           exposure += amt;
         }
@@ -450,7 +581,7 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
           const book = books.get(mint);
           const curve = state.curves.get(mint);
           if (book === undefined || curve === undefined || curve.complete) continue;
-          if (slot < book.coolUntilSlot || book.entries >= P.maxEntriesPerCoin) continue;
+          if (slot < book.coolUntilSlot || book.entries >= P.maxEntriesPerCoin || book.losses >= P.maxLossesPerCoin) continue;
           if (slot - book.createSlot < P.minAgeSlots) continue;
           if (book.lastRq < P.minRealSol || book.lastRq > P.maxRealSol) continue;
           if (book.balances.size < P.minHolders) continue;
@@ -510,8 +641,9 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
       for (const cand of candidates) {
         if (committedPos >= maxOpenPositions || orders.length >= maxOrdersPerBatch) break;
         const cap = safeBuyCap(cand.mint);
-        const targetSol = P.targetStakeSol * ddScale * eqScale;
-        const targetLam = BigInt(Math.floor(targetSol * 1e9));
+        const s1Sol = P.stage1StakeSol * ddScale * eqScale;
+        const s2Sol = P.stage2StakeSol * ddScale * eqScale;
+        const targetLam = BigInt(Math.floor(s1Sol * 1e9));
         let amt = targetLam < cap ? targetLam : cap;
         const availExp = maxExposure - exposure;
         if (amt > availExp) amt = availExp;
@@ -521,29 +653,34 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
 
         const book = books.get(cand.mint)!;
         orders.push({ side: 'buy', mint: cand.mint, quote_lamports: amt, max_slippage_bps: P.buySlippageBps });
-        book.entries += 1;
         active.set(cand.mint, {
           openedSlot: slot,
           entryPrice: book.lastPrice,
           lastAddSlot: slot,
-          adds: 0,
-          targetSol,
-          committedLamports: amt,
-          exiting: false,
+          stage1Adds: 0,
+          stage2Adds: 0,
+          stage1Sol: s1Sol,
+          stage2Sol: s2Sol,
+          peakNetRet: 0,
+          partialTaken: false,
+          closingAll: false,
           isGuardrailProbe: false,
+          filledTrip: false,
+          tripBoughtLamports: 0n,
+          tripSoldLamports: 0n,
         });
         committedPos += 1;
         freeCash -= amt + txFee;
         exposure += amt;
       }
 
-      // 4. Adaptive 6-hour guardrail insurance (guarantees >= 20 distinct >= 0.01 SOL round trips even in dead regimes)
+      // 4. Adaptive 6-hour guardrail insurance (guarantees >= 20 distinct >= 0.01 SOL round trips even in quiet regimes)
       if (firstBlockTime !== null && lastBlockTime !== null && countedMints.size < P.targetCoins6h) {
         const elapsed = lastBlockTime - firstBlockTime;
         if (elapsed >= P.paceStartSec) {
           const span = Math.max(1, P.paceFullSec - P.paceStartSec);
           const frac = Math.min(1, (elapsed - P.paceStartSec) / span);
-          const targetByNow = Math.min(P.targetCoins6h, Math.floor(8 + frac * (P.targetCoins6h - 8)));
+          const targetByNow = Math.min(P.targetCoins6h, Math.floor(6 + frac * (P.targetCoins6h - 6)));
           let inFlightNew = 0;
           for (const mint of active.keys()) {
             if (!countedMints.has(mint)) inFlightNew += 1;
@@ -555,12 +692,9 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
               if (countedMints.has(mint) || active.has(mint) || state.positions.has(mint) || hasPendingBuy(mint)) continue;
               const book = books.get(mint);
               const curve = state.curves.get(mint);
-              if (book === undefined || curve === undefined || curve.complete) continue;
-              if (book.lastRq < 2.0 || book.balances.size < 15) continue;
+              if (book === undefined || curve === undefined || curve.complete || book.lastRq < 2.0) continue;
               if (safeBuyCap(mint) < MIN_ORDER_LAMPORTS) continue;
-              // Prefer liquid coins with positive slot flow so compliance probes carry minimal cost
-              const flowBonus = book.lastTradeIsBuy && book.slotBuySol >= book.slotSellSol ? 100 : 0;
-              const sc = flowBonus + book.lastRq;
+              const sc = (book.lastTradeIsBuy && book.slotBuySol >= book.slotSellSol ? 100 : 0) + book.lastRq;
               if (sc > bestScore || (sc === bestScore && bestMint !== null && mint < bestMint)) {
                 bestScore = sc;
                 bestMint = mint;
@@ -573,11 +707,17 @@ export function createStrategy(params: StrategyParams = DEFAULT_PARAMS): Bot {
                 openedSlot: slot,
                 entryPrice: book.lastPrice,
                 lastAddSlot: slot,
-                adds: P.maxAdds,
-                targetSol: 0.012,
-                committedLamports: MIN_ORDER_LAMPORTS,
-                exiting: false,
+                stage1Adds: 99,
+                stage2Adds: 99,
+                stage1Sol: 0.012,
+                stage2Sol: 0.012,
+                peakNetRet: 0,
+                partialTaken: false,
+                closingAll: false,
                 isGuardrailProbe: true,
+                filledTrip: false,
+                tripBoughtLamports: 0n,
+                tripSoldLamports: 0n,
               });
               committedPos += 1;
               freeCash -= MIN_ORDER_LAMPORTS + txFee;
